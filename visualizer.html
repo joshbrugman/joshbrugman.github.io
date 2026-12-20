@@ -219,7 +219,8 @@ function tick() {
       'energy  ' + A.energy.toFixed(2) + '\n' +
       'motion  ' + A.motion.toFixed(2) + '\n' +
       'density ' + A.density.toFixed(2) + '  (raw ' + raw.toFixed(2) + ')\n' +
-      'bpm     ' + bpmEff.toFixed(0) + '  conf ' + A.conf.toFixed(2) + '  x' + A.tempoMult
+      'bpm     ' + bpmEff.toFixed(0) + '  conf ' + A.conf.toFixed(2) + '  x' + A.tempoMult + '\n' +
+      'video   ' + video.videoWidth + 'x' + video.videoHeight + '  t=' + video.currentTime.toFixed(1)
   }
 }
 
@@ -263,7 +264,18 @@ function startHydra() {
   hydra = new Hydra({ canvas: canvas, detectAudio: false })
   addEventListener('resize', function () { try { hydra.setResolution(W(), H()) } catch (e) {} })
 
-  s0.init({ src: video, dynamic: true })
+    if (location.search.indexOf('bridge') > -1) {
+    // copy video frames through a 2D canvas, which is a more forgiving texture source
+    var vc = document.createElement('canvas'), vctx = vc.getContext('2d')
+    vc.width = 1280; vc.height = 720
+    s0.init({ src: vc, dynamic: true })
+    ;(function draw() {
+      if (video.videoWidth) vctx.drawImage(video, 0, 0, vc.width, vc.height)
+      requestAnimationFrame(draw)
+    })()
+  } else {
+    s0.init({ src: video, dynamic: true })
+  }
 
   function look() {
     var v = src(s0)
@@ -295,6 +307,7 @@ function startHydra() {
       .hue(function () { return P.fbHue * A.fb }),
     function () { return P.fbAmount * (0.55 + 0.45 * A.density) }
   ).out()
+  if (location.search.indexOf('raw') > -1) src(s0).out()   // bypass all effects
 }
 
 /* =====================  CONTROLS: GEAR BUTTON, SLIDER PANEL, KEYS  ===================== */
@@ -336,6 +349,19 @@ function startHydra() {
 
   function togglePanel() { box.style.display = box.style.display === 'none' ? 'block' : 'none' }
   function toggleHud() { hudOn = !hudOn; $('hud').style.display = hudOn ? 'block' : 'none' }
+
+    function togglePreview() {                                  // <-- NEW: paste it here
+    video.style.cssText = video.style.opacity === '1'
+      ? 'position:fixed;width:2px;height:2px;opacity:0;pointer-events:none'
+      : 'position:fixed;left:10px;bottom:60px;width:320px;z-index:40;opacity:1;pointer-events:none'
+  }
+
+  var gear = document.createElement('button')
+  gear.textContent = '⚙'
+  gear.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:30;font-size:20px;padding:6px 12px;' +
+    'border-radius:8px;border:1px solid #fff6;background:#000a;color:#fff;cursor:pointer'
+  gear.onclick = function () { toggleHud(); togglePanel(); togglePreview() }   // <-- CHANGED: added togglePreview()
+  document.body.appendChild(gear)
 
   var gear = document.createElement('button')
   gear.textContent = '⚙'
