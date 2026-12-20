@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visualizer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #overlay { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
+             align-items: center; justify-content: center; gap: 14px; background: #000; color: #fff; }
+  #overlay button { font-size: 18px; padding: 12px 22px; border-radius: 999px; border: 1px solid #fff6;
+                    background: #111; color: #fff; cursor: pointer; }
+  #overlay button:hover { background: #222; }
+  #msg { opacity: .7; font-size: 14px; min-height: 1.2em; max-width: 80vw; text-align: center; }
+  #hud { position: fixed; left: 10px; top: 10px; z-index: 5; display: none; pointer-events: none;
+         color: #0f0; font: 12px/1.4 monospace; white-space: pre; text-shadow: 0 0 3px #000; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<pre id="hud"></pre>
+<div id="overlay">
+  <div style="font-size:22px">Visualizer</div>
+  <button id="btnVideo">▶ Play band video</button>
+  <button id="btnMic">🎤 Use microphone / line-in</button>
+  <div id="msg"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/hydra-synth"></script>
+<script>
+/* =====================  SETTINGS  ===================== */
+var VIDEO_URL = '/videos/coy--live-from-mississippi-studios---fox-walker.mp4'
+var RENDER_SCALE = 1      // drop to 0.75 or 0.5 if your GPU struggles
+
+// Your tuned look = FULL-INTENSITY values. Audio scales between calm and these.
+var P = {
+  baseSpeed: 1,
+  // color
+  hueSpeed: 1, hueRange: 0.1, saturation: 1.8, contrast: 2, brightness: 0,
+  colorama: 0, posterize: 0,
+  // warp
+  warpAmount: 6, warpScale: 5, warpSpeed: 0.01, swirl: 1, breathe: 3,
+  // geometry
+  kaleidSides: 6, kaleidMix: 0.1, pixelate: 0,
+  // glow
+  glow: 0.2,
+  // feedback trails
+  fbAmount: 0.9, fbScale: 0.2, fbRotate: 0.1, fbHue: 0.05
+}
+
+// Audio tuning (press D while running to see the live numbers)
+var AUDIO = {
+  floorDb: -55, ceilDb: -14,        // loudness range mapped to 0..1
+  gateLo: 0.10, gateHi: 0.35,       // energy below gateLo = silence -> motion ~ 0
+  minMotion: 0.02,                  // leftover motion in silence
+  densityLo: 0.25, densityHi: 0.75, // spectral "fullness" range mapped to 0..1
+  tempoCenter: 110,                 // tempo detector prefers BPMs near this
+  tempoConf: 0.15,                  // lower = accepts shakier tempo estimates
+  phaseLock: 0.15                   // how hard the pulse snaps to detected kicks
+}
+
+/* =====================  HELPERS / STATE  ===================== */
+var $ = function (id) { return document.getElementById(id) }
+var clamp = function (x, a, b) { return Math.min(b, Math.max(a, x)) }
+var smooth = function (a, b, x) { var t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t) }
+
+// Live values that Hydra reads every frame
+var A = { energy: 0, density: 0, bpm: 110, tempoMult: 1, conf: 0, phase: 0,
+          motion: AUDIO.minMotion, fx: 0, fb: 0, pulse: 0, tempoF: 1 }
+
+var video = document.createElement('video')
+video.src = VIDEO_URL
+video.loop = true
+video.playsInline = true
+video.preload = 'auto'
+video.style.cssText = 'position:fixed;width:2px;height:2px;opacity:0;pointer-events:none'
+document.body.appendChild(video)
+
+var ctx, analyser, spec, prevSpec, wave, hydra
+var FFT = 2048, NB = 20
+var bandEdges = [], bandVal = new Float32Array(NB), binLo, binLow, binHi
+var onsetBuf = [], timeBuf = []
+var lastT = performance.now(), lastEst = 0, lastOnset = 0, lowAvg = 0
+var pend = 0, pendBpm = 100, primed = false, hudOn = false, hudT = 0
+
+/* =====================  START  ===================== */
+function whenReady(v) {
+  return new Promise(function (res, rej) {
+    if (v.readyState >= 2) return res()
+    v.addEventListener('loadeddata', res, { once: true })
+    v.addEventListener('error', function () { rej(new Error('video failed to load, check VIDEO_URL')) }, { once: true })
+  })
+}
+
+async function start(mode) {
+  $('msg').textContent = 'Loading…'
+  try {
+    ctx = new (window.AudioContext || window.webkitAudioContext)()
+    ctx.resume()
+    analyser = ctx.createAnalyser()
+    analyser.fftSize = FFT
+    analyser.smoothingTimeConstant = 0
+    analyser.minDecibels = -90
+    analyser.maxDecibels = -20
+    spec = new Uint8Array(analyser.frequencyBinCount)
+    prevSpec = new Uint8Array(analyser.frequencyBinCount)
+    wave = new Uint8Array(FFT)
+
+    if (mode === 'mic') video.muted = true
+    else {
+      ctx.createMediaElementSource(video).connect(analyser)
+      analyser.connect(ctx.destination)
+    }
+    var playing = video.play()
+
+    if (mode === 'mic') {
+      var stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      })
+      ctx.createMediaStreamSource(stream).connect(analyser)
+      var mute = ctx.createGain(); mute.gain.value = 0          // keeps analyser alive, no feedback
+      analyser.connect(mute); mute.connect(ctx.destination)
+    }
+
+    await whenReady(video)
+    await playing
+    buildBands()
+    startHydra()
+    setInterval(tick, 20)
+    $('overlay').style.display = 'none'
+  } catch (e) {
+    console.error(e)
+    $('msg').textContent = 'Could not start: ' + e.message + ' (reload the page to retry)'
+  }
+}
+$('btnVideo').onclick = function () { start('video') }
+$('btnMic').onclick = function () { start('mic') }
+
+function buildBands() {
+  var binHz = ctx.sampleRate / FFT
+  for (var b = 0; b <= NB; b++) bandEdges.push(Math.round(80 * Math.pow(12000 / 80, b / NB) / binHz))
+  for (b = 1; b <= NB; b++) if (bandEdges[b] <= bandEdges[b - 1]) bandEdges[b] = bandEdges[b - 1] + 1
+  binLo = Math.round(40 / binHz); binLow = Math.round(180 / binHz); binHi = Math.round(5000 / binHz)
+}
+
+/* =====================  AUDIO ANALYSIS (50x/sec)  ===================== */
+function tick() {
+  var now = performance.now()
+  var dt = Math.min((now - lastT) / 1000, 0.1)
+  lastT = now
+  analyser.getByteFrequencyData(spec)
+  analyser.getByteTimeDomainData(wave)
+
+  // 1) Loudness -> energy (fast attack, slow release)
+  var sum = 0, i, b, k
+  for (i = 0; i < wave.length; i++) { var w = (wave[i] - 128) / 128; sum += w * w }
+  var db = 20 * Math.log10(Math.sqrt(sum / wave.length) + 1e-5)
+  var lvl = clamp((db - AUDIO.floorDb) / (AUDIO.ceilDb - AUDIO.floorDb), 0, 1)
+  A.energy += (lvl - A.energy) * (lvl > A.energy ? 0.12 : 0.02)
+
+  // 2) Density = how much of the spectrum is populated (sparse solo vs full band)
+  var peak = 0
+  for (b = 0; b < NB; b++) {
+    var s = 0, lo = bandEdges[b], hi = bandEdges[b + 1]
+    for (k = lo; k < hi; k++) s += spec[k]
+    bandVal[b] = s / (hi - lo)
+    if (bandVal[b] > peak) peak = bandVal[b]
+  }
+  var raw = 0
+  if (peak > 60) {
+    for (b = 0; b < NB; b++) raw += clamp((bandVal[b] - (peak - 150)) / 60, 0, 1)
+    raw /= NB
+  }
+  var dens = clamp((raw - AUDIO.densityLo) / (AUDIO.densityHi - AUDIO.densityLo), 0, 1)
+  A.density += (dens - A.density) * 0.015
+
+  // 3) Spectral flux = onset strength (whole band for tempo, lows for kick sync)
+  var flux = 0, low = 0
+  for (i = binLo; i < binHi; i++) {
+    var d = spec[i] - prevSpec[i]
+    if (d > 0) { flux += d; if (i < binLow) low += d }
+  }
+  flux /= (binHi - binLo); low /= (binLow - binLo)
+  prevSpec.set(spec)
+  if (!primed) { primed = true; return }
+  onsetBuf.push(flux); timeBuf.push(now)
+  if (onsetBuf.length > 300) { onsetBuf.shift(); timeBuf.shift() }
+
+  // 4) Beat clock: runs at detected BPM, gently snapped to kick onsets
+  var bpmEff = A.bpm * A.tempoMult
+  A.phase += dt * bpmEff / 60
+  lowAvg += (low - lowAvg) * 0.04
+  if (low > lowAvg * 1.8 + 1.5 && now - lastOnset > 180 && A.energy > AUDIO.gateLo) {
+    lastOnset = now
+    A.phase -= (A.phase - Math.round(A.phase)) * AUDIO.phaseLock
+  }
+  if (now - lastEst > 400 && onsetBuf.length > 200) {
+    lastEst = now
+    if (A.energy > AUDIO.gateLo) estimateTempo()
+  }
+
+  // 5) Derived controls for Hydra
+  var gate = smooth(AUDIO.gateLo, AUDIO.gateHi, A.energy)
+  A.motion = AUDIO.minMotion + (1 - AUDIO.minMotion) * gate * (0.6 + 0.4 * A.energy)
+  A.fx = Math.pow(A.motion, 1.5)          // amplitude of distortions
+  A.fb = A.motion * A.motion              // per-frame feedback motion (compounds, so keep it tiny in silence)
+  A.pulse = Math.pow(0.5 + 0.5 * Math.cos(2 * Math.PI * A.phase), 3) * gate
+  A.tempoF = clamp(bpmEff / 120, 0.5, 1.8)
+  var sp = P.baseSpeed * A.motion * A.tempoF
+  window.speed = sp
+  if (hydra && hydra.synth) hydra.synth.speed = sp
+
+  if (hudOn && now - hudT > 100) {
+    hudT = now
+    $('hud').textContent =
+      'energy  ' + A.energy.toFixed(2) + '\n' +
+      'motion  ' + A.motion.toFixed(2) + '\n' +
+      'density ' + A.density.toFixed(2) + '  (raw ' + raw.toFixed(2) + ')\n' +
+      'bpm     ' + bpmEff.toFixed(0) + '  conf ' + A.conf.toFixed(2) + '  x' + A.tempoMult
+  }
+}
+
+// Tempo = autocorrelation of the onset curve over the last ~6 seconds
+function estimateTempo() {
+  var n = onsetBuf.length
+  var dtS = (timeBuf[n - 1] - timeBuf[0]) / 1000 / (n - 1)
+  var mean = 0, j
+  for (j = 0; j < n; j++) mean += onsetBuf[j]
+  mean /= n
+  var x = onsetBuf.map(function (v) { return v - mean })
+  function acf(lag) {
+    var L = Math.floor(lag), f = lag - L, s = 0, c = 0
+    for (var i = 0; i + L + 1 < n; i++) { s += x[i] * (x[i + L] * (1 - f) + x[i + L + 1] * f); c++ }
+    return c > 0 ? s / c : 0
+  }
+  var var0 = acf(0) + 1e-9
+  var best = 0, bestScore = -1e9
+  for (var b = 60; b <= 180; b++) {
+    var lag = 60 / b / dtS
+    var prior = Math.exp(-0.5 * Math.pow(Math.log2(b / AUDIO.tempoCenter) / 0.6, 2))
+    var sc = (acf(lag) + 0.5 * acf(lag * 2)) * prior
+    if (sc > bestScore) { bestScore = sc; best = b }
+  }
+  A.conf = bestScore / var0
+  if (A.conf < AUDIO.tempoConf) return
+  if (Math.abs(best - pendBpm) / pendBpm < 0.05) pend++
+  else { pendBpm = best; pend = 1 }
+  if (pend >= 3) {                          // same answer 3 times in a row
+    A.bpm = Math.abs(best - A.bpm) / A.bpm < 0.1 ? A.bpm + (best - A.bpm) * 0.5 : best
+    pend = 0
+  }
+}
+
+/* =====================  HYDRA  ===================== */
+function startHydra() {
+  var canvas = $('c')
+  var W = function () { return Math.round(innerWidth * RENDER_SCALE) }
+  var H = function () { return Math.round(innerHeight * RENDER_SCALE) }
+  canvas.width = W(); canvas.height = H()
+  hydra = new Hydra({ canvas: canvas, detectAudio: false })
+  addEventListener('resize', function () { try { hydra.setResolution(W(), H()) } catch (e) {} })
+
+  s0.init({ src: video, dynamic: true })
+
+  function look() {
+    var v = src(s0)
+      .hue(function () { return Math.sin(time * P.hueSpeed) * P.hueRange * (0.5 + A.density) })
+      .saturate(function () { return 1 + (P.saturation - 1) * (0.35 + 0.65 * A.density) })
+      .contrast(function () { return 1 + (P.contrast - 1) * (0.4 + 0.6 * A.density) })
+      .brightness(function () { return P.brightness + 0.04 * A.pulse })
+      .modulate(noise(P.warpScale, P.warpSpeed), function () {
+        return P.warpAmount * (0.04 + 0.96 * Math.pow(A.density, 1.5)) * (0.15 + 0.85 * A.fx)
+      })
+    if (P.colorama > 0) v = v.colorama(P.colorama)
+    if (P.posterize > 0) v = v.posterize(P.posterize, 0.6)
+    if (P.swirl > 0) v = v.modulateRotate(osc(2, 0.1), function () { return P.swirl * (0.2 + 0.8 * A.density) * A.fx })
+    if (P.breathe > 0) v = v.modulateScale(osc(3, 0.1), function () { return P.breathe * (0.55 + 0.45 * A.pulse) * A.fx })
+    if (P.pixelate > 0) v = v.pixelate(P.pixelate, P.pixelate * 0.6)
+    return v
+  }
+
+  var fx = P.kaleidMix > 0
+    ? look().blend(look().kaleid(P.kaleidSides), function () { return P.kaleidMix * A.density })
+    : look()
+
+  if (P.glow > 0) fx = fx.add(voronoi(5, 0.3, 0.3).color(0.2, 0.7, 1), function () { return P.glow * A.density })
+
+  fx.blend(
+    src(o0)
+      .scale(function () { return 1 + (P.fbScale - 1) * A.fb })
+      .rotate(function () { return P.fbRotate * A.fb * A.tempoF })
+      .hue(function () { return P.fbHue * A.fb }),
+    function () { return P.fbAmount * (0.55 + 0.45 * A.density) }
+  ).out()
+}
+
+/* =====================  KEYS  ===================== */
+addEventListener('keydown', function (e) {
+  if (e.key === 'd') { hudOn = !hudOn; $('hud').style.display = hudOn ? 'block' : 'none' }
+  if (e.key === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()
+  if (e.key === 'h') A.tempoMult = A.tempoMult === 1 ? 0.5 : A.tempoMult === 0.5 ? 2 : 1   // fix half/double-time
+})
+</script>
+</body>
+</html>
