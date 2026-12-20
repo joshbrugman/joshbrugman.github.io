@@ -13,7 +13,7 @@
                     background: #111; color: #fff; cursor: pointer; }
   #overlay button:hover { background: #222; }
   #msg { opacity: .7; font-size: 14px; min-height: 1.2em; max-width: 80vw; text-align: center; }
-  #hud { position: fixed; left: 10px; top: 10px; z-index: 5; display: none; pointer-events: none;
+  #hud { position: fixed; left: 10px; top: 10px; z-index: 25; display: none; pointer-events: none;
          color: #0f0; font: 12px/1.4 monospace; white-space: pre; text-shadow: 0 0 3px #000; }
 </style>
 </head>
@@ -33,23 +33,24 @@
 var VIDEO_URL = '/videos/coy--live-from-mississippi-studios---fox-walker.mp4'
 var RENDER_SCALE = 1      // drop to 0.75 or 0.5 if your GPU struggles
 
-// Your tuned look = FULL-INTENSITY values. Audio scales between calm and these.
+// FULL-INTENSITY look. Audio scales between calm and these.
+// (Safer starting values for dark stage footage. Raise gradually toward the wilder look.)
 var P = {
   baseSpeed: 1,
   // color
-  hueSpeed: 1, hueRange: 0.1, saturation: 1.8, contrast: 2, brightness: 0,
+  hueSpeed: 1, hueRange: 0.1, saturation: 1.5, contrast: 1.2, brightness: 0.05,
   colorama: 0, posterize: 0,
   // warp
-  warpAmount: 6, warpScale: 5, warpSpeed: 0.01, swirl: 1, breathe: 3,
+  warpAmount: 0.8, warpScale: 5, warpSpeed: 0.01, swirl: 0.5, breathe: 1,
   // geometry
   kaleidSides: 6, kaleidMix: 0.1, pixelate: 0,
   // glow
   glow: 0.2,
   // feedback trails
-  fbAmount: 0.9, fbScale: 0.2, fbRotate: 0.1, fbHue: 0.05
+  fbAmount: 0.6, fbScale: 0.97, fbRotate: 0.01, fbHue: 0.01
 }
 
-// Audio tuning (press D while running to see the live numbers)
+// Audio tuning (press D or click the gear to see the live numbers)
 var AUDIO = {
   floorDb: -55, ceilDb: -14,        // loudness range mapped to 0..1
   gateLo: 0.10, gateHi: 0.35,       // energy below gateLo = silence -> motion ~ 0
@@ -113,6 +114,7 @@ async function start(mode) {
       analyser.connect(ctx.destination)
     }
     var playing = video.play()
+    playing.catch(function () {})   // real errors still surface below via await
 
     if (mode === 'mic') {
       var stream = await navigator.mediaDevices.getUserMedia({
@@ -295,12 +297,62 @@ function startHydra() {
   ).out()
 }
 
-/* =====================  KEYS  ===================== */
-addEventListener('keydown', function (e) {
-  if (e.key === 'd') { hudOn = !hudOn; $('hud').style.display = hudOn ? 'block' : 'none' }
-  if (e.key === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()
-  if (e.key === 'h') A.tempoMult = A.tempoMult === 1 ? 0.5 : A.tempoMult === 0.5 ? 2 : 1   // fix half/double-time
-})
+/* =====================  CONTROLS: GEAR BUTTON, SLIDER PANEL, KEYS  ===================== */
+;(function () {
+  var defs = {
+    baseSpeed: [0, 3, 0.01], hueSpeed: [0, 5, 0.01], hueRange: [0, 0.5, 0.01],
+    saturation: [0, 3, 0.01], contrast: [0.5, 2.5, 0.01], brightness: [-0.3, 0.3, 0.01],
+    warpAmount: [0, 8, 0.01], swirl: [0, 2, 0.01], breathe: [0, 4, 0.01],
+    kaleidMix: [0, 1, 0.01], glow: [0, 1, 0.01],
+    fbAmount: [0, 0.95, 0.01], fbScale: [0.2, 1.05, 0.005],
+    fbRotate: [-0.1, 0.1, 0.001], fbHue: [0, 0.05, 0.001]
+  }
+
+  var box = document.createElement('div')
+  box.style.cssText = 'position:fixed;right:10px;top:10px;z-index:20;width:240px;max-height:90vh;' +
+    'overflow:auto;padding:10px;background:#000c;color:#fff;font:12px system-ui;border-radius:8px;display:none'
+  Object.keys(defs).forEach(function (key) {
+    var d = defs[key], row = document.createElement('label')
+    row.style.cssText = 'display:block;margin:6px 0'
+    var out = document.createElement('span'); out.style.float = 'right'; out.textContent = P[key]
+    var inp = document.createElement('input')
+    inp.type = 'range'; inp.min = d[0]; inp.max = d[1]; inp.step = d[2]; inp.value = P[key]
+    inp.style.width = '100%'
+    inp.oninput = function () { P[key] = parseFloat(inp.value); out.textContent = P[key] }
+    row.append(key, out, inp)
+    box.appendChild(row)
+  })
+  var copy = document.createElement('button')
+  copy.textContent = 'Copy settings'
+  copy.style.cssText = 'margin-top:8px;width:100%;padding:6px;cursor:pointer'
+  copy.onclick = function () {
+    var txt = JSON.stringify(P, null, 2)
+    console.log(txt)
+    if (navigator.clipboard) navigator.clipboard.writeText(txt)
+    copy.textContent = 'Copied (also in Console)'
+  }
+  box.appendChild(copy)
+  document.body.appendChild(box)
+
+  function togglePanel() { box.style.display = box.style.display === 'none' ? 'block' : 'none' }
+  function toggleHud() { hudOn = !hudOn; $('hud').style.display = hudOn ? 'block' : 'none' }
+
+  var gear = document.createElement('button')
+  gear.textContent = '⚙'
+  gear.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:30;font-size:20px;padding:6px 12px;' +
+    'border-radius:8px;border:1px solid #fff6;background:#000a;color:#fff;cursor:pointer'
+  gear.onclick = function () { toggleHud(); togglePanel() }
+  document.body.appendChild(gear)
+
+  addEventListener('keydown', function (e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+    var k = e.key.toLowerCase()
+    if (k === 'd') toggleHud()
+    if (k === 'g') togglePanel()
+    if (k === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()
+    if (k === 'h') A.tempoMult = A.tempoMult === 1 ? 0.5 : A.tempoMult === 0.5 ? 2 : 1   // fix half/double-time
+  })
+})()
 </script>
 </body>
 </html>
